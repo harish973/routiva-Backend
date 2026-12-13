@@ -1,35 +1,32 @@
-# routiva-backend
+# HabitFlow backend
 
-Node + TypeScript + Express + Prisma (PostgreSQL) API for Routiva, a habit tracker with streaks and XP.
+Node.js + TypeScript + Express + Prisma (PostgreSQL) REST API for HabitFlow, a habit tracker with schedule-aware streaks, XP, achievements and challenges.
 
-## Setup
+## Quick start
 ```bash
-cp .env.example .env          # set JWT_ACCESS_SECRET
-docker compose up -d          # local Postgres
+cp .env.example .env            # set JWT_ACCESS_SECRET (16+ chars)
+docker compose up -d            # local Postgres
 npm install
-npx prisma migrate dev --name init
-npm run dev                   # http://localhost:4000
-npm test
+npx prisma migrate dev --name init   # creates and applies the first migration - commit prisma/migrations/
+npm run seed                    # challenges; add SEED_DEMO=true SEED_DEMO_PASSWORD=... for a demo user
+npm run dev                     # http://localhost:4000
 ```
+- API docs (Swagger UI): `http://localhost:4000/api/docs` · raw spec: `/api/openapi.json`
+- Health: `GET /health`
+
+## Scripts
+`npm test` (unit tests) · `npm run lint` (typecheck) · `npm run build` · `npm run prisma:validate` · `npm run seed`
 
 ## API
-| Method | Path | Notes |
-|---|---|---|
-| POST | /auth/register | `{email,password,name,timezone?}` -> user + tokens |
-| POST | /auth/login | -> user + tokens |
-| POST | /auth/refresh | `{refreshToken}`; single-use rotation, reuse revokes the whole family |
-| POST | /auth/logout | `{refreshToken}`; revokes the family |
-| GET/PATCH | /me | profile, totalXp, level progress |
-| GET/POST | /habits | list (with streaks) / create `{title,description?,scheduleDays?}` |
-| GET/PATCH/DELETE | /habits/:id | DELETE archives |
-| POST | /habits/:id/completions | `{date?}` (defaults to today in user's timezone; backfill up to 7 days) |
-| DELETE | /habits/:id/completions/:date | undo, XP refunded |
-| GET | /habits/:id/completions | history |
+Base path `/api/v1`. Success: `{ "data": ..., "meta"?: ... }`. Error: `{ "error": { "message", "details"? } }`. Send `Authorization: Bearer <accessToken>` on everything except `/auth/*` (except `/auth/me`) and `/health`. The full endpoint list is in Swagger and `docs/ARCHITECTURE.md`.
 
-Send `Authorization: Bearer <accessToken>` on everything except /auth/*.
+## Rules the code enforces
+- **Schedules:** `DAILY`, `WEEKLY` (weekdays 0=Sun..6=Sat) or `MONTHLY` (days 1-31; day 31 falls on a short month's last day), with optional start/end dates.
+- **Streaks** count scheduled occurrences, computed from history on read (never stored). Unscheduled days never break a streak; today's pending occurrence doesn't break it yet; "today" is the user's timezone.
+- **Completion:** only on scheduled dates, not in the future, back-fill up to 7 days. One completion per habit per date (DB unique constraint; concurrent duplicates -> 409).
+- **XP:** 10 per completion + one-time streak bonuses (7/30/100/365). Completion, XP ledger, achievements and challenge progress commit in one transaction. Undo reverses exactly the XP the completion awarded (negative ledger entry); already-granted achievements are kept.
+- **Auth:** Argon2id passwords, 15-minute JWT access tokens, single-use rotating refresh tokens (reuse revokes the family), password reset tokens are hashed, single-use and expire; reset signs out all sessions. Rate limiting on all routes, stricter on `/auth`.
+- **Ownership:** every query is scoped to the authenticated user; other users' records return 404.
 
-## Rules
-- `scheduleDays`: 0 = Sunday ... 6 = Saturday.
-- Streak = consecutive *scheduled* days completed. Unscheduled days never break it; a scheduled day still pending today doesn't break it yet; completions on unscheduled days don't extend it.
-- Streaks are computed from completion history on read (never stored), so they can't go stale. Changing a habit's schedule recalculates its streak against the new schedule.
-- XP: 10 per completion, plus one-time bonuses when a completion crosses a streak of 7 (+50), 30 (+200), 100 (+500), 365 (+1000). Level n starts at 100*(n-1)^2 total XP.
+## Known gaps
+See `docs/ARCHITECTURE.md` ("Status").

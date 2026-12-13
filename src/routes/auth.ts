@@ -1,24 +1,30 @@
 import { Router } from 'express';
-import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { z } from 'zod';
 import { prisma } from '../db';
 import { config } from '../config';
 import { HttpError } from '../lib/errors';
 import { isValidTimezone } from '../lib/dates';
+import { mailer } from '../lib/mailer';
+import { dummyVerify, hashPassword, verifyPassword } from '../lib/password';
+import { created, ok } from '../lib/respond';
 import { generateRefreshToken, hashToken, signAccessToken } from '../lib/tokens';
-import { ah } from '../middleware/auth';
+import { ah, requireAuth, uid } from '../middleware/auth';
 
 export const authRouter = Router();
 
+const password = z.string().min(8).max(128);
+const email = z.string().trim().toLowerCase().email();
 const registerSchema = z.object({
-  email: z.string().trim().toLowerCase().email(),
-  password: z.string().min(8).max(128),
+  email,
+  password,
   name: z.string().trim().min(1).max(80),
   timezone: z.string().refine(isValidTimezone, 'Invalid IANA timezone').default('UTC'),
 });
-const loginSchema = z.object({ email: z.string().trim().toLowerCase().email(), password: z.string() });
+const loginSchema = z.object({ email, password: z.string().min(1) });
 const refreshSchema = z.object({ refreshToken: z.string().min(1) });
+const forgotSchema = z.object({ email });
+const resetSchema = z.object({ token: z.string().min(1), password });
 
 async function issueTokens(userId: string, familyId: string = crypto.randomUUID()) {
   const { raw, hash } = generateRefreshToken();
@@ -44,17 +50,17 @@ authRouter.post(
   '/register',
   ah(async (req, res) => {
     const body = registerSchema.parse(req.body);
-    const exists = await prisma.user.findUnique({ where: { email: body.email } });
-    if (exists) throw new HttpError(409, 'Email already registered');
+    const passwordHash = await hashPassword(body.password);
     const user = await prisma.user.create({
       data: {
         email: body.email,
         name: body.name,
         timezone: body.timezone,
-        passwordHash: await bcrypt.hash(body.password, 12),
+        passwordHash,
+        settings: { create: {} },
       },
-    });
-    res.status(201).json({ user: publicUser(user), ...(await issueTokens(user.id)) });
+    }); // duplicate email -> unique violation -> 409
+    created(res, { user: publicUser(user), ...(await issueTokens(user.id)) });
   }),
 );
 
@@ -63,9 +69,14 @@ authRouter.post(
   ah(async (req, res) => {
     const body = loginSchema.parse(req.body);
     const user = await prisma.user.findUnique({ where: { email: body.email } });
-    const ok = user && (await bcrypt.compare(body.password, user.passwordHash));
-    if (!user || !ok) throw new HttpError(401, 'Invalid email or password');
-    res.json({ user: publicUser(user), ...(await issueTokens(user.id)) });
+    if (!user) {
+      await dummyVerify(body.password);
+      throw new HttpError(401, 'Invalid email or password');
+    }
+    if (!(await verifyPassword(user.passwordHash, body.password))) {
+      throw new HttpError(401, 'Invalid email or password');
+    }
+    ok(res, { user: publicUser(user), ...(await issueTokens(user.id)) });
   }),
 );
 
@@ -86,14 +97,14 @@ authRouter.post(
     }
     if (stored.expiresAt < new Date()) throw new HttpError(401, 'Refresh token expired');
 
-    // Atomic claim: only one concurrent request can revoke this token.
+    // Atomic claim: only one concurrent request can revoke (and therefore use) this token.
     const claimed = await prisma.refreshToken.updateMany({
       where: { id: stored.id, revokedAt: null },
       data: { revokedAt: new Date() },
     });
     if (claimed.count === 0) throw new HttpError(401, 'Invalid refresh token');
 
-    res.json(await issueTokens(stored.userId, stored.familyId));
+    ok(res, await issueTokens(stored.userId, stored.familyId));
   }),
 );
 
@@ -109,5 +120,59 @@ authRouter.post(
       });
     }
     res.status(204).end();
+  }),
+);
+
+/** Always answers the same way so the endpoint can't be used to discover which emails are registered. */
+authRouter.post(
+  '/forgot-password',
+  ah(async (req, res) => {
+    const { email: address } = forgotSchema.parse(req.body);
+    const user = await prisma.user.findUnique({ where: { email: address } });
+    if (user) {
+      const raw = crypto.randomBytes(32).toString('base64url');
+      await prisma.passwordResetToken.create({
+        data: {
+          userId: user.id,
+          tokenHash: hashToken(raw),
+          expiresAt: new Date(Date.now() + config.RESET_TOKEN_TTL_MINUTES * 60_000),
+        },
+      });
+      await mailer.sendPasswordReset(user.email, `${config.APP_URL}/reset-password?token=${raw}`);
+    }
+    ok(res, { message: 'If that email is registered, a reset link has been sent.' });
+  }),
+);
+
+authRouter.post(
+  '/reset-password',
+  ah(async (req, res) => {
+    const body = resetSchema.parse(req.body);
+    const stored = await prisma.passwordResetToken.findUnique({ where: { tokenHash: hashToken(body.token) } });
+    if (!stored || stored.usedAt || stored.expiresAt < new Date()) {
+      throw new HttpError(400, 'Invalid or expired reset token');
+    }
+    const passwordHash = await hashPassword(body.password);
+    await prisma.$transaction(async (tx) => {
+      // Claim the token atomically so it can only ever be used once.
+      const claimed = await tx.passwordResetToken.updateMany({
+        where: { id: stored.id, usedAt: null },
+        data: { usedAt: new Date() },
+      });
+      if (claimed.count === 0) throw new HttpError(400, 'Invalid or expired reset token');
+      await tx.user.update({ where: { id: stored.userId }, data: { passwordHash } });
+      // A password reset signs the user out everywhere.
+      await tx.refreshToken.updateMany({ where: { userId: stored.userId, revokedAt: null }, data: { revokedAt: new Date() } });
+    });
+    ok(res, { message: 'Password updated. Please log in again.' });
+  }),
+);
+
+authRouter.get(
+  '/me',
+  requireAuth,
+  ah(async (req, res) => {
+    const user = await prisma.user.findUniqueOrThrow({ where: { id: uid(req) } });
+    ok(res, publicUser(user));
   }),
 );

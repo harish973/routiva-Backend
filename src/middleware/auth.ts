@@ -23,3 +23,5 @@ export const ah =
   (req, res, next) => {
     fn(req, res, next).catch(next);
   };
+
+export const uid = (req: Request) => (req as AuthedRequest).userId;
