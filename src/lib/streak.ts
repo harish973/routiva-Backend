@@ -1,24 +1,25 @@
-import { addDays, ISODate, weekday } from './dates';
+import { addDays, ISODate } from './dates';
+import { isScheduled, ScheduleSpec } from './schedule';
 
-const MAX_LOOKBACK_DAYS = 800;
+const MAX_LOOKBACK_DAYS = 1500;
 
 /**
- * Schedule-aware current streak.
+ * Schedule-aware current streak, counted in scheduled occurrences.
  *
- * - Only scheduled weekdays count. Skipping an unscheduled day never breaks a streak.
- * - A scheduled day that is still pending *today* does not break the streak yet.
- * - A completion on an unscheduled day is allowed but does not extend the streak.
+ * - Unscheduled days never break a streak.
+ * - An occurrence that is still pending on `asOf` does not break it yet.
+ * - Completions on unscheduled days are ignored.
+ * - Occurrences outside [startDate, endDate] do not exist.
  */
 export function currentStreak(
   completed: ReadonlySet<ISODate>,
-  scheduleDays: readonly number[],
+  spec: ScheduleSpec,
   asOf: ISODate,
 ): number {
-  if (scheduleDays.length === 0) return 0;
   let streak = 0;
-  let d = asOf;
-  for (let i = 0; i < MAX_LOOKBACK_DAYS; i++, d = addDays(d, -1)) {
-    if (!scheduleDays.includes(weekday(d))) continue;
+  let d = spec.endDate && spec.endDate < asOf ? spec.endDate : asOf;
+  for (let i = 0; i < MAX_LOOKBACK_DAYS && d >= spec.startDate; i++, d = addDays(d, -1)) {
+    if (!isScheduled(spec, d)) continue;
     if (completed.has(d)) {
       streak++;
       continue;
@@ -29,18 +30,17 @@ export function currentStreak(
   return streak;
 }
 
-/** Longest run of consecutive scheduled days that were completed. */
+/** Longest run of consecutive scheduled occurrences that were completed. */
 export function longestStreak(
   completed: ReadonlySet<ISODate>,
-  scheduleDays: readonly number[],
+  spec: ScheduleSpec,
   asOf: ISODate,
 ): number {
-  if (completed.size === 0 || scheduleDays.length === 0) return 0;
-  const start = [...completed].sort()[0];
+  const end = spec.endDate && spec.endDate < asOf ? spec.endDate : asOf;
   let best = 0;
   let run = 0;
-  for (let d = start; d <= asOf; d = addDays(d, 1)) {
-    if (!scheduleDays.includes(weekday(d))) continue;
+  for (let d = spec.startDate; d <= end; d = addDays(d, 1)) {
+    if (!isScheduled(spec, d)) continue;
     if (completed.has(d)) {
       run++;
       if (run > best) best = run;

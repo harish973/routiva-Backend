@@ -7,6 +7,18 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+enum Frequency {
+  DAILY
+  WEEKLY
+  MONTHLY
+}
+
+enum Theme {
+  SYSTEM
+  LIGHT
+  DARK
+}
+
 model User {
   id           String   @id @default(uuid())
   email        String   @unique
@@ -15,20 +27,39 @@ model User {
   timezone     String   @default("UTC")
   totalXp      Int      @default(0)
   createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 
-  habits        Habit[]
-  completions   HabitCompletion[]
-  refreshTokens RefreshToken[]
+  settings       UserSettings?
+  habits         Habit[]
+  categories     HabitCategory[]
+  completions    HabitCompletion[]
+  refreshTokens  RefreshToken[]
+  resetTokens    PasswordResetToken[]
+  xpTransactions XpTransaction[]
+  achievements   UserAchievement[]
+  challenges     ChallengeParticipant[]
+}
+
+model UserSettings {
+  id                   String   @id @default(uuid())
+  userId               String   @unique
+  theme                Theme    @default(SYSTEM)
+  notificationsEnabled Boolean  @default(true)
+  dailyReminderTime    String?  // "HH:mm" in the user's timezone
+  shareProgress        Boolean  @default(false)
+  updatedAt            DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 model RefreshToken {
-  id         String    @id @default(uuid())
-  userId     String
-  familyId   String
-  tokenHash  String    @unique
-  expiresAt  DateTime
-  revokedAt  DateTime?
-  createdAt  DateTime  @default(now())
+  id        String    @id @default(uuid())
+  userId    String
+  familyId  String
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -36,20 +67,56 @@ model RefreshToken {
   @@index([familyId])
 }
 
-model Habit {
-  id           String    @id @default(uuid())
-  userId       String
-  title        String
-  description  String?
-  // 0 = Sunday ... 6 = Saturday
-  scheduleDays Int[]
-  archivedAt   DateTime?
-  createdAt    DateTime  @default(now())
+model PasswordResetToken {
+  id        String    @id @default(uuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
 
-  user        User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  completions HabitCompletion[]
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+}
+
+model HabitCategory {
+  id        String   @id @default(uuid())
+  userId    String
+  name      String
+  color     String   @default("#10B981")
+  icon      String?
+  createdAt DateTime @default(now())
+
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  habits Habit[]
+
+  @@unique([userId, name])
+}
+
+model Habit {
+  id              String    @id @default(uuid())
+  userId          String
+  categoryId      String?
+  title           String
+  description     String?
+  frequency       Frequency @default(DAILY)
+  // WEEKLY: weekdays 0 (Sun) - 6 (Sat). MONTHLY: days of month 1-31. DAILY: empty.
+  scheduleDays    Int[]
+  startDate       DateTime  @db.Date
+  endDate         DateTime? @db.Date
+  reminderEnabled Boolean   @default(false)
+  reminderTime    String?   // "HH:mm" in the user's timezone
+  archivedAt      DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  user        User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  category    HabitCategory?    @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  completions HabitCompletion[]
+
+  @@index([userId, archivedAt])
+  @@index([categoryId])
 }
 
 model HabitCompletion {
@@ -64,5 +131,55 @@ model HabitCompletion {
   user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([habitId, completedOn])
-  @@index([userId])
+  @@index([userId, completedOn])
+}
+
+model XpTransaction {
+  id           String   @id @default(uuid())
+  userId       String
+  completionId String?  // informational; completions can be deleted
+  amount       Int      // negative for reversals
+  reason       String   // COMPLETION | REVERSAL | ACHIEVEMENT | CHALLENGE
+  createdAt    DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+model UserAchievement {
+  id         String   @id @default(uuid())
+  userId     String
+  code       String
+  unlockedAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, code])
+}
+
+model Challenge {
+  id                String   @id @default(uuid())
+  title             String
+  description       String
+  targetCompletions Int
+  startDate         DateTime @db.Date
+  endDate           DateTime @db.Date
+  xpReward          Int
+  createdAt         DateTime @default(now())
+
+  participants ChallengeParticipant[]
+}
+
+model ChallengeParticipant {
+  id          String    @id @default(uuid())
+  userId      String
+  challengeId String
+  joinedAt    DateTime  @default(now())
+  completedAt DateTime?
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  challenge Challenge @relation(fields: [challengeId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, challengeId])
 }
